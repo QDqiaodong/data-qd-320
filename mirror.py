@@ -18,8 +18,10 @@ import os
 import re
 import shutil
 import socket
+import stat
 import tempfile
 import time
+import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import _base
 from dataclasses import dataclass
@@ -1158,12 +1160,42 @@ class Mirror:
         with self._artifact_lock:
             return self.peak_memory, self.peak_staging
 
+    def _approved_artifact_binding(self):
+        """Snapshot the approved primary revision and endpoint at install start.
+
+        A DeploymentStore install binds every artifact it must fetch to the
+        primary/version approved when the install begins; a concurrent
+        :meth:`promote` commits a new binding without rewriting this snapshot.
+        """
+        if self._release:
+            with self._state_lock:
+                return (self._state['primary_revision'],
+                        tuple(self._state['primary']))
+        return 0, self.primary
+
     def get_artifact(self, path, target, *, sha256):
         if self.artifact_replicas is None:
             raise ValueError('artifact replicas are not configured')
         self._check_path(path)
         self._check_target(target)
         self._check_digest(sha256)
+        return self._submit_artifact(path, target, sha256, None)
+
+    def _get_artifact_bound(self, path, target, sha256, binding):
+        """Like :meth:`get_artifact` but uses a caller-snapshotted binding.
+
+        ``binding`` is ``(primary_revision, primary_endpoint)`` captured at
+        install start; the round registry key and the primary source both use
+        it, so a promotion racing the install cannot reroute its reads.
+        """
+        if self.artifact_replicas is None:
+            raise ValueError('artifact replicas are not configured')
+        self._check_path(path)
+        self._check_target(target)
+        self._check_digest(sha256)
+        return self._submit_artifact(path, target, sha256, binding)
+
+    def _submit_artifact(self, path, target, sha256, binding):
         waiter = _ArtifactWaiter(target, sha256)
         # The instance lock covers round lookup and waiter registration so a
         # round can never clean itself up between being found and being joined.
@@ -1171,13 +1203,16 @@ class Mirror:
             with self._artifact_lock:
                 if self._closed:
                     raise ValueError('mirror is closed')
-                if self._release:
-                    with self._state_lock:
-                        revision = self._state['primary_revision']
-                        primary_endpoint = self._state['primary']
+                if binding is None:
+                    if self._release:
+                        with self._state_lock:
+                            revision = self._state['primary_revision']
+                            primary_endpoint = self._state['primary']
+                    else:
+                        revision = 0
+                        primary_endpoint = self.primary
                 else:
-                    revision = 0
-                    primary_endpoint = self.primary
+                    revision, primary_endpoint = binding
                 key = (revision, path)
                 round_obj = self._artifact_rounds.get(key)
                 if round_obj is None or round_obj.cleaned:
@@ -1369,3 +1404,566 @@ class Mirror:
             with contextlib.suppress(OSError):
                 fcntl.flock(self._lock_fh, fcntl.LOCK_UN)
             self._lock_fh.close()
+
+
+# ------------------------------------------------- local deployment store
+
+
+STORE_META_NAME = 'store.json'
+STORE_LOCK_NAME = 'install.lock'
+STORE_BLOBS_DIR = 'blobs'
+STORE_GENS_DIR = 'generations'
+STORE_VIEWS_DIR = 'views'
+STORE_STAGING_DIR = 'staging'
+STORE_CURRENT_NAME = 'current.json'
+STORE_MARKER_NAME = 'marker.json'
+STORE_GEN_PREFIX = 'gen-'
+STORE_GEN_ID_RE = re.compile(r'^gen-[0-9a-f]{32}$')
+STORE_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
+
+# Install result strings shared with the artifact delivery layer.
+STORE_INSTALLED = 'installed'
+STORE_BUSY = 'busy'
+STORE_NO_SPACE = 'no space'
+STORE_SIZE_MISMATCH = 'size mismatch'
+STORE_WRITE_FAILED = 'write failed'
+
+
+class DeploymentView:
+    """A pinned, complete generation of one :class:`DeploymentStore`.
+
+    The view keeps a private directory of hard links to the generation's
+    content-addressed payloads and holds an flock on its marker, so the store
+    never reclaims those bodies while the view is open (in any process).  The
+    name mapping is snapshotted at :meth:`DeploymentStore.open_view`; reads keep
+    working after later publishes or after the installing process exits.
+    """
+
+    __slots__ = ('store', 'generation', 'mapping', '_links', '_view_dir',
+                 '_marker_fd', '_closed')
+
+    def __init__(self, store, generation, record, view_dir, marker_fd,
+                 links):
+        self.store = store
+        self.generation = generation
+        self.mapping = {entry['name']: entry for entry in record['entries']}
+        # name -> absolute path of the view-private hard link
+        self._links = links
+        self._view_dir = view_dir
+        self._marker_fd = marker_fd
+        self._closed = False
+
+    def read(self, name):
+        """Return the complete body bytes published under ``name``."""
+        try:
+            path = self._links[name]
+        except KeyError:
+            raise KeyError(name)
+        with open(path, 'rb') as handle:
+            return handle.read()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self._marker_fd is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(self._marker_fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(self._marker_fd)
+            self._marker_fd = None
+        # Removing the view directory drops the private hard links; the marker
+        # lock being released first lets a concurrent recovery reap nothing
+        # unexpectedly (the directory is ours either way).
+        shutil.rmtree(self._view_dir, ignore_errors=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def __del__(self):  # pragma: no cover - best-effort cleanup
+        with contextlib.suppress(Exception):
+            self.close()
+
+
+class DeploymentStore:
+    """Atomic whole-generation deployment directory with a byte budget.
+
+    Layout (all under ``root``)::
+
+        store.json        recorded max_bytes (must match every opener)
+        install.lock      cross-process mutual exclusion for install()
+        current.json      atomic pointer to the published generation
+        generations/<id>.json   immutable generation manifest
+        blobs/<sha256>    verified, content-addressed payload bodies
+        views/<vid>/      per-open-view marker + hard links to its bodies
+        staging/<token>/  bodies fetched by the in-progress/crashed install
+
+    Payload bytes are counted as unique file inodes across ``blobs``,
+    ``staging`` and live view link directories; a shared body reachable by
+    several names/generations/views counts once.
+    """
+
+    def __init__(self, root, max_bytes):
+        if type(max_bytes) is not int or max_bytes <= 0:
+            raise ValueError('max_bytes must be a positive integer')
+        if isinstance(root, bytes):
+            raise ValueError('root must be a path string or path-like')
+        try:
+            root = os.fspath(root)
+        except TypeError:
+            raise ValueError('root must be a directory path')
+        if not isinstance(root, str) or not root:
+            raise ValueError('root must be a non-empty path')
+        self.root = os.path.abspath(root)
+        self.max_bytes = max_bytes
+        self._blobs_dir = os.path.join(self.root, STORE_BLOBS_DIR)
+        self._gens_dir = os.path.join(self.root, STORE_GENS_DIR)
+        self._views_dir = os.path.join(self.root, STORE_VIEWS_DIR)
+        self._staging_dir = os.path.join(self.root, STORE_STAGING_DIR)
+        self._meta_path = os.path.join(self.root, STORE_META_NAME)
+        self._lock_path = os.path.join(self.root, STORE_LOCK_NAME)
+        self._current_path = os.path.join(self.root, STORE_CURRENT_NAME)
+        os.makedirs(self.root, exist_ok=True)
+        for directory in (self._blobs_dir, self._gens_dir,
+                          self._views_dir, self._staging_dir):
+            os.makedirs(directory, exist_ok=True)
+        self._init_meta()
+
+    # ------------------------------------------------------------- metadata
+
+    def _init_meta(self):
+        if os.path.exists(self._meta_path):
+            try:
+                with open(self._meta_path, 'r', encoding='utf-8') as handle:
+                    meta = json.load(handle)
+            except (OSError, ValueError) as exc:
+                raise ValueError(
+                    'deployment store metadata is corrupt: %s'
+                    % self._meta_path) from exc
+            if meta.get('version') != 1 or meta.get('max_bytes') != self.max_bytes:
+                raise ValueError(
+                    'DeploymentStore opened with max_bytes=%d but %s records '
+                    'max_bytes=%r; all processes sharing the directory must '
+                    'use the same positive integer'
+                    % (self.max_bytes, self._meta_path,
+                       meta.get('max_bytes')))
+            return
+        self._atomic_json(self._meta_path,
+                          {'version': 1, 'max_bytes': self.max_bytes})
+
+    @staticmethod
+    def _atomic_json(path, payload):
+        directory = os.path.dirname(path) or '.'
+        fd, tmp = tempfile.mkstemp(dir=directory, prefix='.tmp-',
+                                   suffix='.json')
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                json.dump(payload, handle, separators=(',', ':'))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, path)
+            dir_fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+
+    # ----------------------------------------------------------- validation
+
+    @staticmethod
+    def _validate_manifest(manifest):
+        if isinstance(manifest, str) or not isinstance(manifest, (list, tuple)):
+            raise ValueError('manifest must be a list of 1 to 8 entries')
+        if not (1 <= len(manifest) <= 8):
+            raise ValueError('manifest must contain 1 to 8 artifacts')
+        entries = []
+        seen_names = set()
+        digest_sizes = {}
+        for item in manifest:
+            if not isinstance(item, (list, tuple)) or len(item) != 4:
+                raise ValueError(
+                    'each manifest entry must be (name, path, size, sha256)')
+            name, path, size, digest = item
+            if not isinstance(name, str) or \
+                    STORE_NAME_RE.fullmatch(name) is None:
+                raise ValueError(
+                    'invalid artifact name %r: allowed characters are ASCII '
+                    'letters, digits, dot, dash and underscore, starting with '
+                    'a letter or digit, at most 64 characters' % (name,))
+            if name in seen_names:
+                raise ValueError('artifact names must be distinct: %r' % name)
+            seen_names.add(name)
+            # Path and digest rules are exactly those of Mirror.get_artifact.
+            Mirror._check_path(path)
+            if type(size) is not int or not (
+                    1 <= size <= ARTIFACT_MAX_BODY):
+                raise ValueError(
+                    'size must be an integer from 1 byte to 8 MiB')
+            Mirror._check_digest(digest)
+            previous = digest_sizes.get(digest)
+            if previous is not None and previous != size:
+                raise ValueError(
+                    'same sha256 %s must declare the same length' % digest)
+            digest_sizes[digest] = size
+            entries.append({'name': name, 'path': path, 'size': size,
+                           'sha256': digest})
+        return entries
+
+    # ------------------------------------------------------------- pointers
+
+    def _read_current_generation(self):
+        try:
+            with open(self._current_path, 'r', encoding='utf-8') as handle:
+                pointer = json.load(handle)
+        except (OSError, ValueError):
+            return None
+        gid = pointer.get('generation')
+        return gid if isinstance(gid, str) else None
+
+    def _load_generation_record(self, gid):
+        if not isinstance(gid, str) or \
+                STORE_GEN_ID_RE.fullmatch(gid) is None:
+            raise FileNotFoundError(
+                'published generation record is missing or invalid')
+        path = os.path.join(self._gens_dir, gid + '.json')
+        try:
+            with open(path, 'r', encoding='utf-8') as handle:
+                record = json.load(handle)
+        except (OSError, ValueError) as exc:
+            raise FileNotFoundError(
+                'published generation record %s is unreadable' % gid) from exc
+        if not isinstance(record, dict) or not isinstance(
+                record.get('entries'), list):
+            raise FileNotFoundError('published generation record %s invalid'
+                                    % gid)
+        return record
+
+    # ----------------------------------------------------------- view pins
+
+    def _reap_views(self):
+        """Reclaim dead view directories; return digests pinned by live views.
+
+        Each view directory holds ``marker.json`` with an flock on the marker
+        file for the view's lifetime.  A non-blocking exclusive lock attempt
+        succeeds only when every holder (the View in some process) is gone:
+        the kernel releases flock locks on process exit, so crashed holders
+        need no cleanup code.  Directories whose marker stays locked are live
+        and their hard-link file names are exactly the digests they pin.
+        """
+        pinned_digests = set()
+        try:
+            view_names = os.listdir(self._views_dir)
+        except OSError:
+            return pinned_digests
+        for vid in view_names:
+            view_dir = os.path.join(self._views_dir, vid)
+            marker_path = os.path.join(view_dir, STORE_MARKER_NAME)
+            if not os.path.isfile(marker_path):
+                continue
+            marker_fd = None
+            try:
+                marker_fd = os.open(marker_path, os.O_RDONLY)
+                try:
+                    fcntl.flock(marker_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    # Lock held by a live view (this process or another).
+                    raise _ViewLive()
+                # Acquired: the previous holder exited without closing.
+                with contextlib.suppress(OSError):
+                    fcntl.flock(marker_fd, fcntl.LOCK_UN)
+                os.close(marker_fd)
+                marker_fd = None
+                shutil.rmtree(view_dir, ignore_errors=True)
+                continue
+            except _ViewLive:
+                pass
+            except OSError:
+                continue
+            finally:
+                if marker_fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(marker_fd)
+            try:
+                for filename in os.listdir(view_dir):
+                    if filename == STORE_MARKER_NAME:
+                        continue
+                    if os.path.isfile(os.path.join(view_dir, filename)):
+                        pinned_digests.add(filename)
+            except OSError:
+                pass
+        return pinned_digests
+
+    def _clear_staging(self):
+        try:
+            names = os.listdir(self._staging_dir)
+        except OSError:
+            return
+        for name in names:
+            path = os.path.join(self._staging_dir, name)
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+
+    def _delete_orphan_blobs(self, pinned_digests):
+        try:
+            names = os.listdir(self._blobs_dir)
+        except OSError:
+            return
+        for name in names:
+            if name in pinned_digests:
+                continue
+            path = os.path.join(self._blobs_dir, name)
+            if os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+
+    # ------------------------------------------------------------ accounting
+
+    def payload_bytes(self):
+        """Logical payload bytes currently held by the deployment disk.
+
+        Counts unique regular-file inodes under ``blobs``, ``staging`` and the
+        view hard-link directories; the same shared body linked from a
+        generation, a view and a staging path is counted once.  Metadata, the
+        Mirror's own artifact source spools and bytes returned to callers are
+        not included.
+        """
+        seen_inodes = set()
+        total = 0
+        for base in (self._blobs_dir, self._staging_dir, self._views_dir):
+            for dirpath, _dirnames, filenames in os.walk(base):
+                for filename in filenames:
+                    if base == self._views_dir and \
+                            filename == STORE_MARKER_NAME:
+                        continue
+                    path = os.path.join(dirpath, filename)
+                    try:
+                        st = os.stat(path)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    inode_key = (st.st_dev, st.st_ino)
+                    if inode_key in seen_inodes:
+                        continue
+                    seen_inodes.add(inode_key)
+                    total += st.st_size
+        return total
+
+    # -------------------------------------------------------------- views
+
+    def open_view(self):
+        """Open the complete generation currently published.
+
+        Raises :class:`FileNotFoundError` when no generation has been
+        published yet.  The returned view pins the generation until
+        :meth:`DeploymentView.close` or the holding process exits.
+        """
+        gid = self._read_current_generation()
+        if gid is None:
+            raise FileNotFoundError(
+                'DeploymentStore %s has no published generation' % self.root)
+        record = self._load_generation_record(gid)
+        vid = 'view-' + uuid.uuid4().hex
+        view_dir = os.path.join(self._views_dir, vid)
+        os.makedirs(view_dir, exist_ok=False)
+        marker_path = os.path.join(view_dir, STORE_MARKER_NAME)
+        marker_fd = None
+        try:
+            with open(marker_path, 'w', encoding='utf-8') as handle:
+                json.dump({'generation': gid, 'pid': os.getpid()}, handle,
+                          separators=(',', ':'))
+                handle.flush()
+                os.fsync(handle.fileno())
+            marker_fd = os.open(marker_path, os.O_RDONLY)
+            # Hold the pin for the life of the View; released automatically
+            # by the kernel if the process is killed.
+            fcntl.flock(marker_fd, fcntl.LOCK_EX)
+            links = {}
+            linked = set()
+            for entry in record['entries']:
+                digest = entry['sha256']
+                if digest not in linked:
+                    blob_path = os.path.join(self._blobs_dir, digest)
+                    link_path = os.path.join(view_dir, digest)
+                    os.link(blob_path, link_path)
+                    linked.add(digest)
+                links[entry['name']] = os.path.join(view_dir, digest)
+        except BaseException:
+            if marker_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(marker_fd)
+            shutil.rmtree(view_dir, ignore_errors=True)
+            raise
+        return DeploymentView(self, gid, record, view_dir, marker_fd, links)
+
+    # -------------------------------------------------------------- install
+
+    def install(self, mirror, manifest):
+        """Install a whole manifest generation synchronously.
+
+        Returns one of ``installed``, ``busy``, ``no space``,
+        ``size mismatch``, ``write failed`` or the artifact delivery result
+        (``delivered`` is consumed internally and becomes ``installed``).
+        """
+        entries = self._validate_manifest(manifest)
+        # Bind every fetched body to the approved primary/version at the start
+        # of this install; a concurrent promote never rewrites the snapshot.
+        binding = mirror._approved_artifact_binding()
+        lock_fh = open(self._lock_path, 'a+')
+        try:
+            try:
+                fcntl.flock(lock_fh.fileno(),
+                            fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return STORE_BUSY
+            try:
+                return self._install_locked(mirror, entries, binding)
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_fh.close()
+
+    def _install_locked(self, mirror, entries, binding):
+        # Recovery first: dead view pins and crashed staging are reclaimed
+        # without any cleanup code from the departed processes.
+        current_gid = self._read_current_generation()
+        live_digests = self._reap_views()
+        self._clear_staging()
+        current_digests = self._generation_digests(current_gid)
+        pinned_digests = current_digests | live_digests
+        self._delete_orphan_blobs(pinned_digests)
+
+        held_bytes = self.payload_bytes()
+
+        # Deduplicate content keys while preserving manifest settlement order
+        # of first appearance.
+        order = []
+        key_entries = {}
+        for index, entry in enumerate(entries):
+            key = (entry['sha256'], entry['size'])
+            if key not in key_entries:
+                key_entries[key] = []
+                order.append(key)
+            key_entries[key].append(index)
+
+        missing = []
+        missing_bytes = 0
+        for key in order:
+            digest, size = key
+            blob_path = os.path.join(self._blobs_dir, digest)
+            if os.path.isfile(blob_path) and os.path.getsize(blob_path) == size:
+                # Verified earlier and still retained: reuse even when the
+                # manifest name or request path changed.
+                continue
+            missing.append(key)
+            missing_bytes += size
+
+        # The peak occupancy is the retained floor plus every missing body;
+        # all missing bodies must be staged before the generation commits.
+        if held_bytes + missing_bytes > self.max_bytes:
+            return STORE_NO_SPACE
+
+        token = 'install-%d-%s' % (os.getpid(), uuid.uuid4().hex)
+        token_dir = os.path.join(self._staging_dir, token)
+        try:
+            os.makedirs(token_dir, exist_ok=True)
+        except OSError:
+            return STORE_WRITE_FAILED
+        staged = {}
+        try:
+            # Settle unreused artifacts one at a time in manifest order so the
+            # source layer sees at most one new artifact round per install.
+            for key in order:
+                if key not in missing:
+                    continue
+                digest, size = key
+                first = entries[key_entries[key][0]]
+                target = os.path.join(token_dir, digest + '.body')
+                future = mirror._get_artifact_bound(
+                    first['path'], target, sha256=digest, binding=binding)
+                outcome = future.result()
+                if outcome != 'delivered':
+                    # Source read or digest/write error: propagate the exact
+                    # artifact result; the published generation is untouched.
+                    return outcome
+                try:
+                    actual_size = os.path.getsize(target)
+                except OSError:
+                    return STORE_WRITE_FAILED
+                if actual_size != size:
+                    return STORE_SIZE_MISMATCH
+                staged[key] = target
+
+            # Every length and digest is verified: move bodies into the
+            # content store, then publish the generation atomically.
+            for key in missing:
+                digest, _size = key
+                try:
+                    os.replace(staged[key],
+                               os.path.join(self._blobs_dir, digest))
+                except OSError:
+                    return STORE_WRITE_FAILED
+
+            gid = STORE_GEN_PREFIX + uuid.uuid4().hex
+            record = {
+                'generation': gid,
+                'created': time.time(),
+                'entries': [dict(name=e['name'], path=e['path'],
+                                 size=e['size'], sha256=e['sha256'])
+                            for e in entries],
+            }
+            try:
+                self._atomic_json(
+                    os.path.join(self._gens_dir, gid + '.json'), record)
+                # Single commit point: after this replace new views see the
+                # whole new generation; existing views keep pinned links.
+                self._atomic_json(self._current_path, {'generation': gid})
+            except OSError:
+                # Local metadata write failure: the pointer was not switched
+                # (or its replace failed atomically), so the old generation
+                # stays published; moved payloads are reclaimed next install.
+                return STORE_WRITE_FAILED
+
+            shutil.rmtree(token_dir, ignore_errors=True)
+            self._gc_after_publish(gid)
+            return STORE_INSTALLED
+        finally:
+            shutil.rmtree(token_dir, ignore_errors=True)
+
+    def _generation_digests(self, gid):
+        if gid is None:
+            return set()
+        try:
+            record = self._load_generation_record(gid)
+        except FileNotFoundError:
+            return set()
+        return {entry['sha256'] for entry in record['entries']
+                if isinstance(entry, dict) and isinstance(
+                    entry.get('sha256'), str)}
+
+    def _gc_after_publish(self, new_gid):
+        # Re-scan views: a runner may have opened the previous generation
+        # while this install was downloading.  Their locked markers keep the
+        # superseded bodies reachable through their private hard links.
+        live_digests = self._reap_views()
+        self._clear_staging()
+        pinned = self._generation_digests(new_gid) | live_digests
+        self._delete_orphan_blobs(pinned)
+
+
+class _ViewLive(Exception):
+    """Internal control flow: a view marker lock is held by a live process."""
