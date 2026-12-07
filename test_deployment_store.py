@@ -27,7 +27,7 @@ PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
-from mirror import DeploymentStore, Mirror  # noqa: E402
+from mirror import ArtifactUnavailable, DeploymentStore, Mirror  # noqa: E402
 
 
 def sha256(data):
@@ -605,6 +605,265 @@ class CrossProcessTests(StoreTestBase):
             self.children.remove(view)
 
 
+class RepairAcceptanceTests(StoreTestBase):
+    """End-to-end corruption repair on a full, pinned, two-generation store.
+
+    Mirrors the acceptance scenario:
+
+    * gen1 (pinned by a long-lived runner) has ``rules`` + ``legacy``;
+    * gen2 (current) has the same ``rules`` digest plus ``live``;
+    * equal-length corruption of ``rules`` makes every view report
+      ``corrupt`` and a reuse install report ``corrupt`` with no source GET;
+    * an equal-length wrong-digest source answer yields ``digest mismatch``
+      without touching the blob;
+    * a repair parked in ``on_write`` makes live readers report
+      ``repairing`` while other items read and ``payload_bytes`` stays at
+      the full budget;
+    * killing the maintainer leaves a stale marker -> ``corrupt`` again;
+    * a retry repairs the digest; the original old view and a freshly opened
+      current view both read the correct body from their own generations,
+      with no new generation installed.
+    """
+
+    BODY_R = b'R' * 12
+    BODY_L = b'L' * 8
+    BODY_V = b'V' * 6
+
+    def _pump_lines(self, proc):
+        lines = []
+        event = threading.Event()
+
+        def pump():
+            for line in proc.stdout:
+                lines.append(line)
+                event.set()
+
+        thread = threading.Thread(target=pump, daemon=True)
+        thread.start()
+        return lines, event, thread
+
+    def _wait_line(self, lines, event, needle, timeout=30):
+        deadline = time.time() + timeout
+        idx = 0
+        while time.time() < deadline:
+            while idx < len(lines):
+                line = lines[idx].strip()
+                idx += 1
+                if needle in line:
+                    return line
+            event.wait(max(0.0, deadline - time.time()))
+            event.clear()
+        raise AssertionError('timed out waiting for %r; lines=%r'
+                             % (needle, [l.strip() for l in lines]))
+
+    def test_full_acceptance_scenario(self):
+        dr = sha256(self.BODY_R)
+        dl = sha256(self.BODY_L)
+        dv = sha256(self.BODY_V)
+        budget = len(self.BODY_R) + len(self.BODY_L) + len(self.BODY_V)
+        root = self.path('repair-accept')
+        store = DeploymentStore(root, budget)
+        manifest1 = [
+            ('rules', '/rules', len(self.BODY_R), dr),
+            ('legacy', '/legacy', len(self.BODY_L), dl),
+        ]
+        manifest2 = [
+            ('rules', '/rules', len(self.BODY_R), dr),
+            ('live', '/live', len(self.BODY_V), dv),
+        ]
+
+        with ScriptedServer() as primary, ScriptedServer() as r1, \
+                ScriptedServer() as r2, ScriptedServer() as r3:
+            primary.routes.update({
+                '/rules': self.BODY_R,
+                '/legacy': self.BODY_L,
+                '/live': self.BODY_V,
+            })
+            ports = [primary.port, r1.port, r2.port, r3.port]
+            mirror = self.mirror(primary, (r1, r2, r3))
+            try:
+                self.assertEqual(store.install(mirror, manifest1),
+                                 'installed')
+                # The long-lived runner pins generation 1 (rules+legacy).
+                runner = self.spawn_helper('runner', root, str(budget),
+                                           stdin=True)
+                ready = runner.stdout.readline().strip()
+                self.assertTrue(ready.startswith('READY gen-'), ready)
+                gid1 = ready.split()[1]
+
+                self.assertEqual(store.install(mirror, manifest2),
+                                 'installed')
+                gid2 = store._read_current_generation()
+                self.assertNotEqual(gid1, gid2)
+                # Full small directory: three unique bodies, shared rules.
+                self.assertEqual(store.payload_bytes(), budget)
+
+                # A current-generation view held by this test process too.
+                current_view = store.open_view()
+                self.assertEqual(current_view.read('rules'), self.BODY_R)
+                self.assertEqual(current_view.read('live'), self.BODY_V)
+
+                def runner_read(name):
+                    runner.stdin.write('read %s\n' % name)
+                    runner.stdin.flush()
+                    return runner.stdout.readline().strip()
+
+                # Equal-length in-place corruption of the shared rules inode.
+                rules_blob = os.path.join(store._blobs_dir, dr)
+                with open(rules_blob, 'r+b') as handle:
+                    handle.seek(0)
+                    handle.write(b'X' * len(self.BODY_R))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+
+                with self.assertRaises(ArtifactUnavailable) as ctx:
+                    current_view.read('rules')
+                self.assertEqual(ctx.exception.reason, 'corrupt')
+                self.assertEqual(runner_read('rules'),
+                                 'UNAVAILABLE corrupt')
+                # Healthy siblings keep serving through both views.
+                self.assertEqual(current_view.read('live'), self.BODY_V)
+                self.assertEqual(runner_read('legacy'),
+                                 'OK %d %s' % (len(self.BODY_L), dl))
+
+                # An install reusing the corrupted digest returns corrupt and
+                # issues no source request.
+                counts_before = dict(primary.counts)
+                self.assertEqual(store.install(mirror, manifest2),
+                                 'corrupt')
+                self.assertEqual(dict(primary.counts), counts_before)
+                self.assertEqual(primary.counts.get('/rules', 0), 1)
+
+                # Source serves an equal-length body with a different digest:
+                # repair reports digest mismatch and leaves the blob alone.
+                primary.routes['/rules'] = b'W' * len(self.BODY_R)
+                self.assertEqual(
+                    store.repair(mirror, '/rules', sha256=dr),
+                    'digest mismatch')
+                with open(rules_blob, 'rb') as handle:
+                    self.assertEqual(handle.read(),
+                                     b'X' * len(self.BODY_R))
+                self.assertEqual(primary.counts.get('/rules', 0), 2)
+                # The failed attempt left an unfinished marker.
+                self.assertTrue(
+                    os.path.exists(store._repair_marker_path(dr)))
+
+                # Correct content again; park a maintenance child in on_write.
+                primary.routes['/rules'] = self.BODY_R
+                repair_proc = self.spawn_helper(
+                    'repair-block', root, str(budget), *map(str, ports),
+                    '/rules', dr, stdin=True)
+                rlines, reven, rpump = self._pump_lines(repair_proc)
+                self.assertEqual(self._wait_line(
+                    rlines, reven, 'ON_WRITE', timeout=30), 'ON_WRITE')
+
+                try:
+                    # Another process opens the CURRENT generation and checks
+                    # the new reader plus its healthy item.
+                    checker = self.spawn_helper(
+                        'check-view', root, str(budget), 'rules,live')
+                    cout, cerr = checker.communicate(timeout=30)
+                    self.assertEqual(checker.returncode, 0, cerr)
+                    self.assertIn('payload=%d' % budget, cout)
+                    self.assertIn('GEN %s' % gid2, cout)
+                    self.assertIn('UNAVAILABLE rules repairing', cout)
+                    self.assertIn(
+                        'READ live %d %s' % (len(self.BODY_V), dv), cout)
+                    self.children.remove(checker)
+
+                    # The original old-generation runner sees repairing too,
+                    # while legacy keeps reading.
+                    self.assertEqual(runner_read('rules'),
+                                     'UNAVAILABLE repairing')
+                    self.assertEqual(runner_read('legacy'),
+                                     'OK %d %s' % (len(self.BODY_L), dl))
+
+                    # The parent-held current view is gated as well; healthy
+                    # reads and usage queries work immediately.
+                    with self.assertRaises(ArtifactUnavailable) as ctx2:
+                        current_view.read('rules')
+                    self.assertEqual(ctx2.exception.reason, 'repairing')
+                    self.assertEqual(current_view.read('live'), self.BODY_V)
+                    self.assertLessEqual(store.payload_bytes(), budget)
+
+                    # Usage observed from the separate checker process already
+                    # printed the exact full occupancy.
+                finally:
+                    repair_proc.kill()
+                    rc = repair_proc.wait(timeout=10)
+                    self.assertLess(rc, 0)
+                    with contextlib.suppress(Exception):
+                        repair_proc.stdin.close()
+                        repair_proc.stdout.close()
+                        repair_proc.stderr.close()
+                    self.children.remove(repair_proc)
+                    time.sleep(0.2)
+
+                # Killed maintainer: locks released, stale marker remains;
+                # reopening the item still reports corrupt in every reader.
+                checker = self.spawn_helper(
+                    'check-view', root, str(budget), 'rules')
+                cout, cerr = checker.communicate(timeout=30)
+                self.assertEqual(checker.returncode, 0, cerr)
+                self.assertIn('UNAVAILABLE rules corrupt', cout)
+                self.children.remove(checker)
+                self.assertEqual(runner_read('rules'),
+                                 'UNAVAILABLE corrupt')
+                with self.assertRaises(ArtifactUnavailable) as ctx3:
+                    current_view.read('rules')
+                self.assertEqual(ctx3.exception.reason, 'corrupt')
+
+                # Retry the repair from the test process (a different process
+                # than the killed maintainer); source now serves the truth.
+                self.assertEqual(store.repair(mirror, '/rules', sha256=dr),
+                                 'repaired')
+                self.assertFalse(
+                    os.path.exists(store._repair_marker_path(dr)))
+                # Gen1 fetch + wrong-digest attempt + killed child + retry.
+                self.assertEqual(primary.counts.get('/rules', 0), 4)
+
+                # The original old view (still pinned by the runner) reads the
+                # repaired rules from its own generation mapping.
+                self.assertEqual(runner_read('rules'),
+                                 'OK %d %s' % (len(self.BODY_R), dr))
+                self.assertEqual(runner_read('legacy'),
+                                 'OK %d %s' % (len(self.BODY_L), dl))
+
+                # A freshly opened current view reads repaired rules and live.
+                checker = self.spawn_helper(
+                    'check-view', root, str(budget), 'rules,live')
+                cout, cerr = checker.communicate(timeout=30)
+                self.assertEqual(checker.returncode, 0, cerr)
+                self.assertIn(
+                    'READ rules %d %s' % (len(self.BODY_R), dr), cout)
+                self.assertIn(
+                    'READ live %d %s' % (len(self.BODY_V), dv), cout)
+                self.children.remove(checker)
+
+                # The parent's long-open current view was repointed in place
+                # by the repair commit and now serves the repaired body.
+                self.assertEqual(current_view.read('rules'), self.BODY_R)
+                self.assertEqual(current_view.read('live'), self.BODY_V)
+
+                # No new generation was installed: exactly gen1 and gen2.
+                self.assertEqual(store._read_current_generation(), gid2)
+                self.assertEqual(
+                    sorted(os.listdir(store._gens_dir)),
+                    sorted([gid1 + '.json', gid2 + '.json']))
+                self.assertEqual(store.payload_bytes(), budget)
+
+                runner.kill()
+                runner.wait(timeout=10)
+                with contextlib.suppress(Exception):
+                    runner.stdin.close()
+                    runner.stdout.close()
+                    runner.stderr.close()
+                self.children.remove(runner)
+                current_view.close()
+            finally:
+                mirror.close()
+
+
 # ------------------------------------------------------------- helper entry
 
 def _helper_runner(root, max_bytes):
@@ -622,6 +881,49 @@ def _helper_runner(root, max_bytes):
                     print('OK %d %s' % (len(data), sha256(data)), flush=True)
                 except KeyError:
                     print('KEYERROR', flush=True)
+                except ArtifactUnavailable as exc:
+                    print('UNAVAILABLE %s' % exc.reason, flush=True)
+
+
+def _helper_check_view(root, max_bytes, names):
+    """Open the CURRENT generation in a fresh process and report each name."""
+    store = DeploymentStore(root, max_bytes)
+    print('payload=%d' % store.payload_bytes(), flush=True)
+    with store.open_view() as view:
+        print('GEN %s' % view.generation, flush=True)
+        for name in names.split(','):
+            try:
+                data = view.read(name)
+                print('READ %s %d %s' % (name, len(data), sha256(data)),
+                      flush=True)
+            except KeyError:
+                print('KEYERROR %s' % name, flush=True)
+            except ArtifactUnavailable as exc:
+                print('UNAVAILABLE %s %s' % (name, exc.reason), flush=True)
+
+
+def _helper_repair_block(root, max_bytes, ports, path, digest):
+    """Run store.repair in a child and park inside on_write until killed."""
+    p0, r1, r2, r3 = [('127.0.0.1', int(p)) for p in ports]
+    mirror = Mirror(p0, None, slots=2,
+                    artifact_replicas=(r1, r2, r3))
+    store = DeploymentStore(root, max_bytes)
+
+    def on_write():
+        print('ON_WRITE', flush=True)
+        # Park until the parent kills this process; a line on stdin also
+        # releases it for graceful in-harness use.
+        try:
+            sys.stdin.readline()
+        except Exception:
+            import time as _time
+            _time.sleep(30)
+
+    try:
+        result = store.repair(mirror, path, sha256=digest, on_write=on_write)
+        print('REPAIR=%s' % result, flush=True)
+    finally:
+        mirror.close()
 
 
 def _helper_view(root, max_bytes, names):
@@ -662,6 +964,11 @@ if __name__ == '__main__':
         _helper_runner(argv[1], int(argv[2]))
     elif argv and argv[0] == 'view':
         _helper_view(argv[1], int(argv[2]), argv[3])
+    elif argv and argv[0] == 'check-view':
+        _helper_check_view(argv[1], int(argv[2]), argv[3])
+    elif argv and argv[0] == 'repair-block':
+        _helper_repair_block(argv[1], int(argv[2]), argv[3:7],
+                             argv[7], argv[8])
     elif argv and argv[0] == 'install-one':
         _helper_install_one(argv[1], int(argv[2]), argv[3:7], argv[7])
     else:

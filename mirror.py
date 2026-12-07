@@ -1415,18 +1415,42 @@ STORE_BLOBS_DIR = 'blobs'
 STORE_GENS_DIR = 'generations'
 STORE_VIEWS_DIR = 'views'
 STORE_STAGING_DIR = 'staging'
+STORE_REPAIRS_DIR = 'repairs'
 STORE_CURRENT_NAME = 'current.json'
 STORE_MARKER_NAME = 'marker.json'
 STORE_GEN_PREFIX = 'gen-'
 STORE_GEN_ID_RE = re.compile(r'^gen-[0-9a-f]{32}$')
 STORE_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
 
-# Install result strings shared with the artifact delivery layer.
+# Install/repair result strings shared with the artifact delivery layer.
 STORE_INSTALLED = 'installed'
 STORE_BUSY = 'busy'
 STORE_NO_SPACE = 'no space'
+STORE_CORRUPT = 'corrupt'
 STORE_SIZE_MISMATCH = 'size mismatch'
 STORE_WRITE_FAILED = 'write failed'
+STORE_REPAIRED = 'repaired'
+STORE_HEALTHY = 'healthy'
+STORE_NOT_RETAINED = 'not retained'
+
+# Reasons carried by ArtifactUnavailable.
+UNAVAILABLE_CORRUPT = 'corrupt'
+UNAVAILABLE_REPAIRING = 'repairing'
+
+
+class ArtifactUnavailable(Exception):
+    """A view cannot deliver the named artifact right now.
+
+    ``reason`` is ``'corrupt'`` when the retained body is missing or fails its
+    manifest length/SHA-256 check (or an unfinished repair pins the digest),
+    and ``'repairing'`` when a live maintenance process is repairing that
+    exact digest.  Healthy items are never affected.
+    """
+
+    def __init__(self, name, reason):
+        self.name = name
+        self.reason = reason
+        super().__init__('artifact %r is unavailable: %s' % (name, reason))
 
 
 class DeploymentView:
@@ -1454,13 +1478,38 @@ class DeploymentView:
         self._closed = False
 
     def read(self, name):
-        """Return the complete body bytes published under ``name``."""
+        """Return the complete body bytes published under ``name``.
+
+        Only bytes whose length and SHA-256 match this view's manifest entry
+        are delivered.  A missing/unreadable body, a failed verification or
+        an unfinished repair raises :class:`ArtifactUnavailable` with
+        ``reason='corrupt'``; a digest currently being repaired by a live
+        maintenance process raises it with ``reason='repairing'``.  Other
+        names are never blocked by a repair of this one.
+        """
         try:
             path = self._links[name]
         except KeyError:
             raise KeyError(name)
-        with open(path, 'rb') as handle:
-            return handle.read()
+        entry = self.mapping[name]
+        digest = entry['sha256']
+        # Gate before opening the body so a rewrite in progress can never be
+        # observed as a partial or mixed payload.  The gate is per digest and
+        # consults on-disk repair state, so it works across processes.
+        reason = self.store._repair_read_reason(digest)
+        if reason is not None:
+            raise ArtifactUnavailable(name, reason)
+        try:
+            with open(path, 'rb') as handle:
+                data = handle.read()
+        except OSError:
+            raise ArtifactUnavailable(name, UNAVAILABLE_CORRUPT)
+        if len(data) != entry['size'] or \
+                hashlib.sha256(data).hexdigest() != digest:
+            # Length-preserving corruption, a torn concurrent rewrite or a
+            # missing/truncated link: never hand out unverified bytes.
+            raise ArtifactUnavailable(name, UNAVAILABLE_CORRUPT)
+        return data
 
     def close(self):
         if self._closed:
@@ -1501,10 +1550,11 @@ class DeploymentStore:
         blobs/<sha256>    verified, content-addressed payload bodies
         views/<vid>/      per-open-view marker + hard links to its bodies
         staging/<token>/  bodies fetched by the in-progress/crashed install
+        repairs/<sha>.json unfinished-repair marker; <sha>.lock flock
 
     Payload bytes are counted as unique file inodes across ``blobs``,
-    ``staging`` and live view link directories; a shared body reachable by
-    several names/generations/views counts once.
+    ``staging``, ``repairs`` body files and live view link directories; a
+    shared body reachable by several names/generations/views counts once.
     """
 
     def __init__(self, root, max_bytes):
@@ -1524,12 +1574,14 @@ class DeploymentStore:
         self._gens_dir = os.path.join(self.root, STORE_GENS_DIR)
         self._views_dir = os.path.join(self.root, STORE_VIEWS_DIR)
         self._staging_dir = os.path.join(self.root, STORE_STAGING_DIR)
+        self._repairs_dir = os.path.join(self.root, STORE_REPAIRS_DIR)
         self._meta_path = os.path.join(self.root, STORE_META_NAME)
         self._lock_path = os.path.join(self.root, STORE_LOCK_NAME)
         self._current_path = os.path.join(self.root, STORE_CURRENT_NAME)
         os.makedirs(self.root, exist_ok=True)
         for directory in (self._blobs_dir, self._gens_dir,
-                          self._views_dir, self._staging_dir):
+                          self._views_dir, self._staging_dir,
+                          self._repairs_dir):
             os.makedirs(directory, exist_ok=True)
         self._init_meta()
 
@@ -1734,19 +1786,27 @@ class DeploymentStore:
     def payload_bytes(self):
         """Logical payload bytes currently held by the deployment disk.
 
-        Counts unique regular-file inodes under ``blobs``, ``staging`` and the
-        view hard-link directories; the same shared body linked from a
-        generation, a view and a staging path is counted once.  Metadata, the
-        Mirror's own artifact source spools and bytes returned to callers are
-        not included.
+        Counts unique regular-file inodes under ``blobs``, ``staging``, the
+        view hard-link directories and ``repairs`` (any repair-retained body
+        counts wherever it lives); the same shared body linked from a
+        generation, a view, a staging path or a repair path is counted once.
+        Metadata (``store.json``, generation records, markers and repair
+        state files), the Mirror's own artifact source spools and bytes
+        returned to callers are not included.
         """
         seen_inodes = set()
         total = 0
-        for base in (self._blobs_dir, self._staging_dir, self._views_dir):
+        for base in (self._blobs_dir, self._staging_dir, self._views_dir,
+                     self._repairs_dir):
             for dirpath, _dirnames, filenames in os.walk(base):
                 for filename in filenames:
                     if base == self._views_dir and \
                             filename == STORE_MARKER_NAME:
+                        continue
+                    if base == self._repairs_dir and (
+                            filename.endswith('.json')
+                            or filename.endswith('.lock')):
+                        # Repair coordination metadata, never payload bodies.
                         continue
                     path = os.path.join(dirpath, filename)
                     try:
@@ -1865,10 +1925,26 @@ class DeploymentStore:
         for key in order:
             digest, size = key
             blob_path = os.path.join(self._blobs_dir, digest)
-            if os.path.isfile(blob_path) and os.path.getsize(blob_path) == size:
-                # Verified earlier and still retained: reuse even when the
-                # manifest name or request path changed.
-                continue
+            # An unfinished repair (a marker left by a failed or killed
+            # maintainer) withholds this digest until a repair succeeds; the
+            # install must not reuse a body that is not known-good.
+            if os.path.exists(self._repair_marker_path(digest)):
+                return STORE_CORRUPT
+            if os.path.isfile(blob_path):
+                try:
+                    blob_size = os.path.getsize(blob_path)
+                except OSError:
+                    blob_size = -1
+                if blob_size == size:
+                    # The retained body has the declared length; it still has
+                    # to verify.  A length-preserving corruption here is the
+                    # exact case repair exists for: report corrupt instead of
+                    # silently publishing (and fetching nothing for) it.
+                    if self._file_sha256(blob_path) == digest:
+                        # Verified earlier and still retained: reuse even when
+                        # the manifest name or request path changed.
+                        continue
+                    return STORE_CORRUPT
             missing.append(key)
             missing_bytes += size
 
@@ -1963,6 +2039,346 @@ class DeploymentStore:
         self._clear_staging()
         pinned = self._generation_digests(new_gid) | live_digests
         self._delete_orphan_blobs(pinned)
+
+    # -------------------------------------------------------------- repair
+
+    @staticmethod
+    def _file_sha256(path):
+        hasher = hashlib.sha256()
+        with open(path, 'rb') as handle:
+            while True:
+                chunk = handle.read(ARTIFACT_CHUNK)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+        return hasher.hexdigest()
+
+    def _repair_marker_path(self, digest):
+        # Persistent record of an unfinished repair for one digest; its mere
+        # presence (with no live lock holder) withholds the item.
+        return os.path.join(self._repairs_dir, digest + '.json')
+
+    def _repair_lock_path(self, digest):
+        # flock coordination file: held by the live repair process/thread.
+        return os.path.join(self._repairs_dir, digest + '.lock')
+
+    def _repair_read_reason(self, digest):
+        """Return the read gate reason for ``digest``.
+
+        ``'repairing'`` while a live repair holds the per-digest lock,
+        ``'corrupt'`` when a stale unfinished marker remains after a failed
+        or killed maintainer, and ``None`` when ordinary content verification
+        should decide.  Never raises for coordination-state I/O trouble.
+        """
+        lock_path = self._repair_lock_path(digest)
+        marker_path = self._repair_marker_path(digest)
+        fd = None
+        try:
+            fd = os.open(lock_path, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                # The lock is held by a live repair in this or another process.
+                return UNAVAILABLE_REPAIRING
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except FileNotFoundError:
+            if os.path.exists(marker_path):
+                return UNAVAILABLE_CORRUPT
+            return None
+        except OSError:
+            return None
+        finally:
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        if os.path.exists(marker_path):
+            # No live holder but the repair never finalized: the item must not
+            # become readable on leftover bytes; another repair may retry.
+            return UNAVAILABLE_CORRUPT
+        return None
+
+    def _active_generation_ids(self):
+        """Ordered retained generation ids: current pointer, then live views.
+
+        A generation is retained for repair lookup when it is the published
+        current generation or is pinned by a view whose marker flock is held
+        by a live process (in any process).  Dead view directories are left
+        for the next install's reaping and do not count.
+        """
+        gids = []
+        seen = set()
+
+        def add(gid):
+            if isinstance(gid, str) and \
+                    STORE_GEN_ID_RE.fullmatch(gid) is not None and \
+                    gid not in seen:
+                seen.add(gid)
+                gids.append(gid)
+
+        add(self._read_current_generation())
+        try:
+            view_names = os.listdir(self._views_dir)
+        except OSError:
+            return gids
+        for vid in view_names:
+            marker_path = os.path.join(self._views_dir, vid, STORE_MARKER_NAME)
+            if not os.path.isfile(marker_path):
+                continue
+            marker_fd = None
+            try:
+                marker_fd = os.open(marker_path, os.O_RDONLY)
+                try:
+                    fcntl.flock(marker_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    # Lock held: this view's holder is alive somewhere.
+                    try:
+                        with open(marker_path, 'r', encoding='utf-8') as handle:
+                            marker = json.load(handle)
+                        add(marker.get('generation'))
+                    except (OSError, ValueError):
+                        pass
+                    continue
+                # The non-blocking lock was acquired: the previous holder
+                # exited and the kernel released its pin.
+                with contextlib.suppress(OSError):
+                    fcntl.flock(marker_fd, fcntl.LOCK_UN)
+            except OSError:
+                continue
+            finally:
+                if marker_fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(marker_fd)
+        return gids
+
+    def _retained_length(self, digest):
+        """The declared length of ``digest`` in a retained generation."""
+        for gid in self._active_generation_ids():
+            try:
+                record = self._load_generation_record(gid)
+            except FileNotFoundError:
+                continue
+            for entry in record.get('entries', []):
+                if isinstance(entry, dict) and \
+                        entry.get('sha256') == digest and \
+                        type(entry.get('size')) is int:
+                    return entry['size']
+        return None
+
+    def _retained_blob_healthy(self, digest, size):
+        blob_path = os.path.join(self._blobs_dir, digest)
+        try:
+            st = os.stat(blob_path)
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode) or st.st_size != size:
+            return False
+        try:
+            return self._file_sha256(blob_path) == digest
+        except OSError:
+            return False
+
+    def _write_repair_marker(self, digest, size):
+        self._atomic_json(self._repair_marker_path(digest), {
+            'version': 1,
+            'sha256': digest,
+            'size': size,
+            'pid': os.getpid(),
+            'state': 'repairing',
+        })
+
+    @staticmethod
+    def _fsync_dir(path):
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            with contextlib.suppress(OSError):
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def _relink_view_digest(self, digest, blob_path):
+        """Repoint every view's ``<digest>`` hard link at the repaired blob.
+
+        A :class:`DeploymentView` opens its per-name link path afresh on every
+        read and keeps no body descriptor, so replacing the directory entry
+        makes already-open views in every process serve the repaired inode
+        while preserving their original generation mapping and names.
+        """
+        try:
+            view_names = os.listdir(self._views_dir)
+        except OSError:
+            return
+        for vid in view_names:
+            link_path = os.path.join(self._views_dir, vid, digest)
+            try:
+                if not os.path.lexists(link_path):
+                    continue
+                os.unlink(link_path)
+                os.link(blob_path, link_path)
+            except FileNotFoundError:
+                # The view directory or link vanished concurrently (its
+                # holder closed the view).
+                continue
+            except OSError:
+                # A failed repoint leaves the old link; read-side length and
+                # digest verification still withholds bad bytes and a later
+                # retry can repair the digest again.
+                continue
+        self._fsync_dir(self._views_dir)
+
+    def _commit_repaired_body(self, blob_path, target_path, digest):
+        """Atomically promote the verified fetch target into the blob store.
+
+        The target inode becomes the single repaired body entity; then every
+        view link for the digest is repointed at it so pinned generations
+        read the repair without any new generation being installed.
+        """
+        os.replace(target_path, blob_path)
+        self._fsync_dir(self._blobs_dir)
+        self._relink_view_digest(digest, blob_path)
+
+    def repair(self, mirror, path, *, sha256, on_write=None):
+        """Repair a retained digest in place from the trusted Mirror source.
+
+        ``path`` and ``sha256`` use the same validators as
+        :meth:`Mirror.get_artifact`.  The expected length is taken from the
+        current generation or a generation pinned by a live view; a digest
+        absent from those manifests returns ``not retained`` without touching
+        a source.  A verified healthy blob with no unfinished repair returns
+        ``healthy``.  Occupancy (an install or another repair) is checked
+        first and yields ``busy``.
+
+        The fetch binds to the Mirror's approved primary revision/endpoint
+        captured at repair start and otherwise uses the unchanged artifact
+        selection, single-GET, fallback and budget machinery.  Only after the
+        complete body passes both length and SHA-256 checks is the deployment
+        body changed.  Returns ``repaired`` on success; source failures
+        propagate the artifact result, digest/length problems return
+        ``digest mismatch``/``size mismatch`` and a local write failure
+        returns ``write failed``.  A failed or killed repair leaves an
+        unfinished marker that keeps the item unreadable until another
+        :meth:`repair` retry succeeds.
+
+        ``on_write``, when callable, is invoked exactly once with no
+        arguments after the deployment body is first changed and before
+        readability is restored; while it is blocked readers see
+        ``repairing`` for this digest and ordinary bytes for every other
+        item.
+        """
+        Mirror._check_path(path)
+        Mirror._check_digest(sha256)
+        if on_write is not None and not callable(on_write):
+            raise TypeError('on_write must be callable or None')
+        if getattr(mirror, 'artifact_replicas', None) is None:
+            raise ValueError('artifact replicas are not configured')
+        # Approved version at repair start; a concurrent promote cannot
+        # rewrite this binding, exactly as for install.
+        binding = mirror._approved_artifact_binding()
+        lock_fh = open(self._lock_path, 'a+')
+        try:
+            try:
+                fcntl.flock(lock_fh.fileno(),
+                            fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return STORE_BUSY
+            try:
+                return self._repair_locked(
+                    mirror, path, sha256, on_write, binding)
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_fh.close()
+
+    def _repair_locked(self, mirror, path, digest, on_write, binding):
+        size = self._retained_length(digest)
+        if size is None:
+            return STORE_NOT_RETAINED
+        marker_path = self._repair_marker_path(digest)
+        lock_path = self._repair_lock_path(digest)
+        if not os.path.exists(marker_path) and \
+                self._retained_blob_healthy(digest, size):
+            return STORE_HEALTHY
+
+        # Per-digest ownership lock.  The global install.lock already
+        # serializes repair against install and every other repair; this
+        # lock additionally gives cross-process readers a live-vs-stale
+        # signal via a non-blocking flock probe.
+        repair_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            try:
+                fcntl.flock(repair_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return STORE_BUSY
+            # Persist the unfinished state before any source read or body
+            # change: live readers probe the lock and get 'repairing'; if this
+            # process is killed the marker survives and reads stay 'corrupt'.
+            self._write_repair_marker(digest, size)
+
+            token = 'repair-%d-%s' % (os.getpid(), uuid.uuid4().hex)
+            token_dir = os.path.join(self._staging_dir, token)
+            try:
+                os.makedirs(token_dir, exist_ok=True)
+            except OSError:
+                return STORE_WRITE_FAILED
+            target = os.path.join(token_dir, digest + '.body')
+            try:
+                future = mirror._get_artifact_bound(
+                    path, target, sha256=digest, binding=binding)
+                outcome = future.result()
+                if outcome != 'delivered':
+                    # Source error or digest failure: propagate the exact
+                    # artifact result.  The deployment body is untouched;
+                    # the marker remains so the item cannot become readable
+                    # and another process may retry.
+                    return outcome
+                try:
+                    actual_size = os.path.getsize(target)
+                except OSError:
+                    return STORE_WRITE_FAILED
+                if actual_size != size:
+                    return STORE_SIZE_MISMATCH
+                try:
+                    verified_digest = self._file_sha256(target)
+                except OSError:
+                    return STORE_WRITE_FAILED
+                if verified_digest != digest:
+                    # The artifact layer already checked the caller digest;
+                    # this is the explicit length+digest gate required
+                    # before any deployment body change.
+                    return 'digest mismatch'
+
+                blob_path = os.path.join(self._blobs_dir, digest)
+                try:
+                    self._commit_repaired_body(blob_path, target, digest)
+                except OSError:
+                    return STORE_WRITE_FAILED
+
+                # First change to the deployment body has happened; the item
+                # is still gated by the marker.  Fire the acceptance hook once,
+                # before restoring readability.
+                if on_write is not None:
+                    on_write()
+
+                try:
+                    os.unlink(marker_path)
+                except OSError:
+                    return STORE_WRITE_FAILED
+                self._fsync_dir(self._repairs_dir)
+                return STORE_REPAIRED
+            finally:
+                # The verified target was renamed into blobs/ on success; on
+                # every other path the token directory (and any partial
+                # delivery temp) is reclaimed.
+                shutil.rmtree(token_dir, ignore_errors=True)
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(repair_fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(repair_fd)
 
 
 class _ViewLive(Exception):
